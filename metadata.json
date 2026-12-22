@@ -1,0 +1,8 @@
+{
+  "name": "Remix AnonDesk - nur Pseudonymisierer",
+  "description": "Lokales Windows-Pseudonymisierungs- \u0026 Prompt-Werkzeug mit Excel-Datenbank, Text-Expander und Browser-Plugin.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
