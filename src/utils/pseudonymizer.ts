@@ -1,10 +1,20 @@
 import type {
   DetectionRules,
+  DetectionStage,
   MappingCategory,
   MappingEntry,
+  OutputCheckResult,
   ProcessResult,
   ReplacementMatch,
+  RundlaufResult,
 } from '../types/anondesk';
+import {
+  isValidGermanHealthId,
+  isValidGermanSvnr,
+  isValidGermanTaxId,
+  isValidIban,
+  isValidLuhn,
+} from './validators';
 
 const CATEGORY_PREFIX: Record<MappingCategory, string> = {
   patient: 'PATIENT',
@@ -141,16 +151,25 @@ export function pseudonymizeText(
   const workingEntries = [...existingEntries];
   const newlyAdded: MappingEntry[] = [];
   const newClearTexts = new Set<string>();
+  const stageByClearText = new Map<string, DetectionStage>();
   const whitelistSet = buildWhitelistSet(rules.whitelist);
+  const protectedSpans: Array<{ start: number; end: number }> = [];
+
+  const isInsideProtectedSpan = (start: number, end: number): boolean =>
+    protectedSpans.some((span) => start >= span.start && end <= span.end);
 
   const registerIfMissing = (
     rawValue: string,
     category: MappingCategory,
-    customPrefix?: string
+    customPrefix?: string,
+    stage: DetectionStage = 'engine'
   ): void => {
     const clean = rawValue.trim();
     if (!clean) return;
     if (whitelistSet.has(clean.toLowerCase())) return;
+    if (!stageByClearText.has(clean)) {
+      stageByClearText.set(clean, stage);
+    }
     const activeLookup = buildAliasLookup(workingEntries, rules.expandNameAliases, whitelistSet);
     if (activeLookup.has(clean)) return;
     if (category === 'patient' && isAlreadyKnownPerson(clean, activeLookup)) return;
@@ -170,119 +189,59 @@ export function pseudonymizeText(
     newClearTexts.add(clean);
   };
 
-  // 1. Dates (TT.MM.JJJJ)
-  if (rules.detectDates) {
-    const dateMatches = inputText.match(/\b(?:0[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\.\d{4}\b/g) ?? [];
-    for (const d of dateMatches) {
-      registerIfMissing(d, 'date');
-    }
-  }
+  // ============================================================================
+  // STUFE 1: VORLAUF (Longest-first exact/structured identifiers before engine)
+  // Prevents partial-match leaks (e.g. phone eating case ID, Luhn eating IBAN,
+  // PLZ breaking an address match).
+  // ============================================================================
 
-  // 2. Times (HH:MM)
-  if (rules.detectTimes) {
-    const timeMatches = inputText.match(/\b(?:[01]\d|2[0-3]):[0-5]\d\b/g) ?? [];
-    for (const t of timeMatches) {
-      registerIfMissing(t, 'time');
-    }
-  }
-
-  // 3. Emails
-  if (rules.detectEmails) {
-    const emailMatches = inputText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
-    for (const email of emailMatches) {
-      registerIfMissing(email, 'custom', 'EMAIL');
-    }
-  }
-
-  // 4. IBANs
+  // 1a. IBANs (Mod-97 validated, protected from Luhn credit card partial matches)
   if (rules.detectIbans) {
-    const ibanMatches = inputText.match(/\b[A-Z]{2}\d{2}(?:\s?\d{4}){3,5}(?:\s?\d{1,4})?\b/g) ?? [];
-    for (const iban of ibanMatches) {
-      registerIfMissing(iban, 'custom', 'IBAN');
-    }
-  }
-
-  // 5. Phone numbers (German & international patterns, minimum 7 digits)
-  if (rules.detectPhones) {
-    const phoneRegex = /(?:\+49|0049|0)[1-9][0-9\s\-/()]{5,18}[0-9]/g;
-    const phoneMatches = inputText.match(phoneRegex) ?? [];
-    for (const phone of phoneMatches) {
-      const digitsOnly = phone.replace(/\D/g, '');
-      // Avoid matching dates or short codes
-      if (digitsOnly.length >= 7 && !/^\d{2}\.\d{2}\.\d{4}$/.test(phone.trim())) {
-        registerIfMissing(phone.trim(), 'custom', 'TEL');
+    const ibanRegex = /\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = ibanRegex.exec(inputText)) !== null) {
+      const candidate = m[0].trim();
+      if (isValidIban(candidate)) {
+        protectedSpans.push({ start: m.index, end: m.index + m[0].length });
+        registerIfMissing(candidate, 'custom', 'IBAN', 'vorlauf');
       }
     }
   }
 
-  // 5b. Case IDs, Aktenzeichen, Patienten-/Fall-/Versicherungsnummern
+  // 1b. Case IDs, Aktenzeichen, Patienten-/Fall-/Versicherungs-/Personalnummern
   if (rules.detectCaseIds) {
     const caseIdRegex =
-      /\b(?:(?:Aktenzeichen|Az\.?|AZ|Fall-?Nr\.?|Pat\.?-?Nr\.?|Patienten-?Nr\.?|Vers\.?-?Nr\.?|Kunden-?Nr\.?|Vorgangs-?Nr\.?)\s*:?\s*[A-Z0-9][A-Z0-9\-/.]{2,22})\b/g;
-    const caseMatches = inputText.match(caseIdRegex) ?? [];
-    for (const cid of caseMatches) {
-      registerIfMissing(cid.trim(), 'custom', 'AKTE');
+      /\b(?:(?:Aktenzeichen|Az\.?|AZ|Fall-?Nr\.?|Pat\.?-?Nr\.?|Patienten-?Nr\.?|Vers\.?-?Nr\.?|Kunden-?Nr\.?|Vorgangs-?Nr\.?|Personal-?Nr\.?)\s*:?\s*[A-Z0-9][A-Z0-9\-/.]{2,22})\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = caseIdRegex.exec(inputText)) !== null) {
+      protectedSpans.push({ start: m.index, end: m.index + m[0].length });
+      registerIfMissing(m[0].trim(), 'custom', 'AKTE', 'vorlauf');
     }
   }
 
-  // 5c. German street addresses and PLZ + City
+  // 1c. German street addresses and PLZ + City
   if (rules.detectAddresses) {
     const streetRegex =
       /\b(?:[A-ZÄÖÜ][a-zäöüß-]+(?:straße|strasse|str\.|weg|platz|allee|gasse|ring|damm|ufer|chaussee)|(?:Am|An der|Im|In der|Auf dem)\s+[A-ZÄÖÜ][a-zäöüß-]+)\s+\d{1,4}[a-zA-Z]?(?:\s*[-/]\s*\d{1,4}[a-zA-Z]?)?\b/g;
-    const streetMatches = inputText.match(streetRegex) ?? [];
-    for (const street of streetMatches) {
-      registerIfMissing(street.trim(), 'custom', 'ADRESSE');
+    let m: RegExpExecArray | null;
+    while ((m = streetRegex.exec(inputText)) !== null) {
+      protectedSpans.push({ start: m.index, end: m.index + m[0].length });
+      registerIfMissing(m[0].trim(), 'custom', 'ADRESSE', 'vorlauf');
     }
 
     const plzCityRegex =
       /\b\d{5}\s+[A-ZÄÖÜ][a-zäöüß-]+(?:\s+(?:am|an der|im|in der|ob der)\s+[A-ZÄÖÜ][a-zäöüß-]+)?\b/g;
-    const plzMatches = inputText.match(plzCityRegex) ?? [];
-    for (const plz of plzMatches) {
+    while ((m = plzCityRegex.exec(inputText)) !== null) {
+      const plz = m[0].trim();
       const cityPart = plz.replace(/^\d{5}\s+/, '').split(/\s+/)[0];
       if (!NON_NAME_WORDS.has(cityPart)) {
-        registerIfMissing(plz.trim(), 'custom', 'PLZ_ORT');
+        protectedSpans.push({ start: m.index, end: m.index + m[0].length });
+        registerIfMissing(plz, 'custom', 'PLZ_ORT', 'vorlauf');
       }
     }
   }
 
-  // 6. Table names: "Nachname, Vorname"
-  if (rules.detectTableNames) {
-    const tableNameRegex = /\b([A-ZÄÖÜ][a-zäöüß-]{1,30},\s*[A-ZÄÖÜ][a-zäöüß-]{1,30})\b/g;
-    let match: RegExpExecArray | null;
-    while ((match = tableNameRegex.exec(inputText)) !== null) {
-      const candidate = match[1].trim();
-      const firstWord = candidate.split(',')[0].trim();
-      if (!NON_NAME_WORDS.has(firstWord)) {
-        registerIfMissing(candidate, 'patient');
-      }
-    }
-  }
-
-  // 7. Titled names in prose: "Herr Max Mustermann", "Frau Dr. Weber", "Patientin Anna Berger", "Prof. Hartmann"
-  if (rules.detectTitledNames) {
-    const salutationRegex =
-      /\b(?:Herrn?|Frau|Patient(?:in)?)\s+((?:(?:Prof\.|Dr\.)\s+)*[A-ZÄÖÜ][a-zäöüß-]+(?:\s+[A-ZÄÖÜ][a-zäöüß-]+)?)/g;
-    let m: RegExpExecArray | null;
-    while ((m = salutationRegex.exec(inputText)) !== null) {
-      const coreName = m[1].trim();
-      const words = coreName.split(/\s+/);
-      if (words.every((w) => !NON_NAME_WORDS.has(w))) {
-        registerIfMissing(coreName, 'patient');
-      }
-    }
-
-    const academicRegex =
-      /\b((?:(?:Prof\.|Dr\.)\s+)+[A-ZÄÖÜ][a-zäöüß-]+(?:\s+[A-ZÄÖÜ][a-zäöüß-]+)?)/g;
-    while ((m = academicRegex.exec(inputText)) !== null) {
-      const coreName = m[1].trim();
-      const words = coreName.replace(/^(?:(?:Prof\.|Dr\.)\s+)+/, '').split(/\s+/);
-      if (words.every((w) => !NON_NAME_WORDS.has(w))) {
-        registerIfMissing(coreName, 'patient');
-      }
-    }
-  }
-
-  // 7b. User-defined custom regular expression rules
+  // 1d. User-defined custom regular expression rules
   if (Array.isArray(rules.customRegexRules) && rules.customRegexRules.length > 0) {
     for (const customRule of rules.customRegexRules) {
       if (!customRule.enabled || !customRule.pattern.trim()) continue;
@@ -296,7 +255,8 @@ export function pseudonymizeText(
           guard++;
           const hit = match[0]?.trim();
           if (hit) {
-            registerIfMissing(hit, customRule.category, safePrefix);
+            protectedSpans.push({ start: match.index, end: match.index + match[0].length });
+            registerIfMissing(hit, customRule.category, safePrefix, 'vorlauf');
           }
           if (match[0] === '') {
             regex.lastIndex++;
@@ -308,8 +268,185 @@ export function pseudonymizeText(
     }
   }
 
-  // 8. Build final alias lookup and perform single-pass longest-first replacement
+  // ============================================================================
+  // STUFE 2: ENGINE (Validated German PII classes + structured patterns)
+  // ============================================================================
+
+  // 2a. German Steuer-ID (11 digits, ISO 7064 validated)
+  if (rules.detectTaxIds) {
+    const taxIdRegex = /\b[1-9]\d{10}\b|\b[1-9]\d{1}\s\d{3}\s\d{3}\s\d{3}\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = taxIdRegex.exec(inputText)) !== null) {
+      if (isInsideProtectedSpan(m.index, m.index + m[0].length)) continue;
+      if (isValidGermanTaxId(m[0])) {
+        protectedSpans.push({ start: m.index, end: m.index + m[0].length });
+        registerIfMissing(m[0].trim(), 'custom', 'STEUER_ID', 'engine');
+      }
+    }
+  }
+
+  // 2b. German Rentenversicherungsnummer (SVNR)
+  if (rules.detectSvnr) {
+    const svnrRegex = /\b\d{2}\s?(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])\d{2}\s?[A-Z]\s?\d{3}\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = svnrRegex.exec(inputText)) !== null) {
+      if (isInsideProtectedSpan(m.index, m.index + m[0].length)) continue;
+      if (isValidGermanSvnr(m[0])) {
+        protectedSpans.push({ start: m.index, end: m.index + m[0].length });
+        registerIfMissing(m[0].trim(), 'custom', 'SVNR', 'engine');
+      }
+    }
+  }
+
+  // 2c. German eGK Krankenversichertennummer ([A-Z]\d{9})
+  if (rules.detectHealthIds) {
+    const healthIdRegex = /\b[A-Z]\d{9}\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = healthIdRegex.exec(inputText)) !== null) {
+      if (isInsideProtectedSpan(m.index, m.index + m[0].length)) continue;
+      if (isValidGermanHealthId(m[0])) {
+        protectedSpans.push({ start: m.index, end: m.index + m[0].length });
+        registerIfMissing(m[0].trim(), 'custom', 'EGK', 'engine');
+      }
+    }
+  }
+
+  // 2d. Payment / Credit Cards (Luhn validated, never inside IBAN spans)
+  if (rules.detectCreditCards) {
+    const cardRegex = /\b(?:\d{4}[\s-]?){3}\d{1,7}\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = cardRegex.exec(inputText)) !== null) {
+      if (isInsideProtectedSpan(m.index, m.index + m[0].length)) continue;
+      if (isValidLuhn(m[0])) {
+        protectedSpans.push({ start: m.index, end: m.index + m[0].length });
+        registerIfMissing(m[0].trim(), 'custom', 'KARTE', 'engine');
+      }
+    }
+  }
+
+  // 2e. German License Plates (KFZ-Kennzeichen)
+  if (rules.detectLicensePlates) {
+    const kfzRegex = /\b[A-ZÄÖÜ]{1,3}-[A-Z]{1,2}\s?\d{1,4}[EH]?\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = kfzRegex.exec(inputText)) !== null) {
+      if (isInsideProtectedSpan(m.index, m.index + m[0].length)) continue;
+      registerIfMissing(m[0].trim(), 'custom', 'KFZ', 'engine');
+    }
+  }
+
+  // 2f. Dates (TT.MM.JJJJ)
+  if (rules.detectDates) {
+    const dateMatches = inputText.match(/\b(?:0[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\.\d{4}\b/g) ?? [];
+    for (const d of dateMatches) {
+      registerIfMissing(d, 'date', undefined, 'engine');
+    }
+  }
+
+  // 2g. Times (HH:MM)
+  if (rules.detectTimes) {
+    const timeMatches = inputText.match(/\b(?:[01]\d|2[0-3]):[0-5]\d\b/g) ?? [];
+    for (const t of timeMatches) {
+      registerIfMissing(t, 'time', undefined, 'engine');
+    }
+  }
+
+  // 2h. Emails
+  if (rules.detectEmails) {
+    const emailMatches = inputText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
+    for (const email of emailMatches) {
+      registerIfMissing(email, 'custom', 'EMAIL', 'engine');
+    }
+  }
+
+  // 2i. Phone numbers (German & international patterns, minimum 7 digits, outside protected spans)
+  if (rules.detectPhones) {
+    const phoneRegex = /(?:\+49|0049|0)[1-9][0-9\s\-/()]{5,18}[0-9]/g;
+    let m: RegExpExecArray | null;
+    while ((m = phoneRegex.exec(inputText)) !== null) {
+      if (isInsideProtectedSpan(m.index, m.index + m[0].length)) continue;
+      const phone = m[0];
+      const digitsOnly = phone.replace(/\D/g, '');
+      if (digitsOnly.length >= 7 && !/^\d{2}\.\d{2}\.\d{4}$/.test(phone.trim())) {
+        registerIfMissing(phone.trim(), 'custom', 'TEL', 'engine');
+      }
+    }
+  }
+
+  // 2j. Table names: "Nachname, Vorname"
+  if (rules.detectTableNames) {
+    const tableNameRegex = /\b([A-ZÄÖÜ][a-zäöüß-]{1,30},\s*[A-ZÄÖÜ][a-zäöüß-]{1,30})\b/g;
+    let match: RegExpExecArray | null;
+    while ((match = tableNameRegex.exec(inputText)) !== null) {
+      const candidate = match[1].trim();
+      const firstWord = candidate.split(',')[0].trim();
+      if (!NON_NAME_WORDS.has(firstWord)) {
+        registerIfMissing(candidate, 'patient', undefined, 'engine');
+      }
+    }
+  }
+
+  // 2k. Titled names in prose: "Herr Max Mustermann", "Frau Dr. Weber", "Patientin Anna Berger", "Prof. Hartmann"
+  if (rules.detectTitledNames) {
+    const salutationRegex =
+      /\b(?:Herrn?|Frau|Patient(?:in)?)\s+((?:(?:Prof\.|Dr\.)\s+)*[A-ZÄÖÜ][a-zäöüß-]+(?:\s+[A-ZÄÖÜ][a-zäöüß-]+)?)/g;
+    let m: RegExpExecArray | null;
+    while ((m = salutationRegex.exec(inputText)) !== null) {
+      const coreName = m[1].trim();
+      const words = coreName.split(/\s+/);
+      if (words.every((w) => !NON_NAME_WORDS.has(w))) {
+        registerIfMissing(coreName, 'patient', undefined, 'engine');
+      }
+    }
+
+    const academicRegex =
+      /\b((?:(?:Prof\.|Dr\.)\s+)+[A-ZÄÖÜ][a-zäöüß-]+(?:\s+[A-ZÄÖÜ][a-zäöüß-]+)?)/g;
+    while ((m = academicRegex.exec(inputText)) !== null) {
+      const coreName = m[1].trim();
+      const words = coreName.replace(/^(?:(?:Prof\.|Dr\.)\s+)+/, '').split(/\s+/);
+      if (words.every((w) => !NON_NAME_WORDS.has(w))) {
+        registerIfMissing(coreName, 'patient', undefined, 'engine');
+      }
+    }
+  }
+
+  // ============================================================================
+  // STUFE 3: NACHZUG (Human-approved / Active-Learning terms)
+  // ============================================================================
+  if (Array.isArray(rules.learnedTerms) && rules.learnedTerms.length > 0) {
+    for (const term of rules.learnedTerms) {
+      const clean = term.trim();
+      if (clean && inputText.includes(clean)) {
+        registerIfMissing(clean, 'custom', 'NACHZUG', 'nachzug');
+      }
+    }
+  }
+
+  // ============================================================================
+  // STUFE 4: RESTWORT (Catch leftover surname fragments from detected patient names)
+  // ============================================================================
   const finalLookup = buildAliasLookup(workingEntries, rules.expandNameAliases, whitelistSet);
+  if (rules.enableRestwortPass !== false) {
+    for (const entry of workingEntries) {
+      if (entry.status !== 'Aktiv' || entry.category !== 'patient') continue;
+      const clean = entry.clearText.replace(/^(?:(?:Prof\.|Dr\.)\s+)+/i, '').trim();
+      if (!clean || clean.includes(',')) continue;
+      const tokens = clean.split(/\s+/).filter(Boolean);
+      if (tokens.length >= 2) {
+        const surname = tokens[tokens.length - 1];
+        if (
+          surname.length >= 4 &&
+          !NON_NAME_WORDS.has(surname) &&
+          !whitelistSet.has(surname.toLowerCase()) &&
+          !finalLookup.has(surname)
+        ) {
+          finalLookup.set(surname, { pseudonym: entry.pseudonym, category: 'patient' });
+          stageByClearText.set(surname, 'restwort');
+        }
+      }
+    }
+  }
+
+  // Single-pass longest-first replacement
   const sortedKeys = Array.from(finalLookup.keys()).sort((a, b) => b.length - a.length);
 
   if (sortedKeys.length === 0) {
@@ -318,6 +455,10 @@ export function pseudonymizeText(
       updatedEntries: workingEntries,
       newlyAdded,
       replacements: [],
+      rundlauf:
+        rules.enableRundlaufCheck !== false
+          ? { status: 'exakt', label: 'zeichengenau', safeToForward: true }
+          : undefined,
     };
   }
 
@@ -335,15 +476,133 @@ export function pseudonymizeText(
       replacement: info.pseudonym,
       category: info.category,
       isNew: newClearTexts.has(matched),
+      stage: stageByClearText.get(matched) ?? 'vorlauf',
     });
     return info.pseudonym;
   });
+
+  const rundlauf =
+    rules.enableRundlaufCheck !== false
+      ? verifyRoundTrip(
+          inputText,
+          outputText,
+          workingEntries,
+          rules.expandNameAliases,
+          whitelistSet,
+          finalLookup
+        )
+      : undefined;
 
   return {
     outputText,
     updatedEntries: workingEntries,
     newlyAdded,
     replacements,
+    rundlauf,
+  };
+}
+
+/**
+ * 3-state round-trip verification (Rundlauf) ported from kuckuck-privacy-bridge:
+ * - 'exakt' (zeichengenau): character-exact match (or canonical alias match)
+ * - 'wortlaut' (im Wortlaut): only line breaks/whitespace inside replaced values differ
+ * - 'fehler' (weicht ab): mapping is broken — do not forward
+ */
+export function verifyRoundTrip(
+  originalText: string,
+  pseudonymizedText: string,
+  entries: MappingEntry[],
+  expandNameAliases = true,
+  whitelistSet?: Set<string>,
+  aliasLookupOverride?: Map<string, { pseudonym: string; category: MappingCategory }>
+): RundlaufResult {
+  const restored = depseudonymizeText(pseudonymizedText, entries).outputText;
+  if (restored === originalText) {
+    return { status: 'exakt', label: 'zeichengenau', safeToForward: true };
+  }
+
+  // Normalize known alias canonicalizations (e.g. "Max Mustermann" -> "Mustermann, Max", or Restwort surname)
+  const aliasMap =
+    aliasLookupOverride ?? buildAliasLookup(entries, expandNameAliases, whitelistSet ?? new Set());
+  const canonicalByPseudo = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.status === 'Aktiv' && !canonicalByPseudo.has(entry.pseudonym)) {
+      canonicalByPseudo.set(entry.pseudonym, entry.clearText.trim());
+    }
+  }
+
+  let canonicalOriginal = originalText;
+  const sortedAliases = Array.from(aliasMap.keys()).sort((a, b) => b.length - a.length);
+  if (sortedAliases.length > 0) {
+    const re = new RegExp(sortedAliases.map((k) => escapeRegExp(k)).join('|'), 'g');
+    canonicalOriginal = originalText.replace(re, (m) => {
+      const info = aliasMap.get(m);
+      return (info && canonicalByPseudo.get(info.pseudonym)) || m;
+    });
+  }
+
+  if (restored === canonicalOriginal) {
+    return { status: 'exakt', label: 'zeichengenau', safeToForward: true };
+  }
+
+  const normalizeWs = (s: string) => s.replace(/\s+/g, ' ').trim();
+  if (normalizeWs(restored) === normalizeWs(canonicalOriginal)) {
+    return {
+      status: 'wortlaut',
+      label: 'im Wortlaut',
+      safeToForward: true,
+      details: 'Nur Zeilenumbrüche oder Leerzeichen innerhalb ersetzter Werte weichen ab.',
+    };
+  }
+
+  return {
+    status: 'fehler',
+    label: 'weicht ab',
+    safeToForward: false,
+    details: 'Rückübersetzung weicht vom Original ab — Zuordnung prüfen, nicht weitergeben.',
+  };
+}
+
+/**
+ * Regel 3 (PseudosGuard / REGELN.md): Inspect cloud model output before display/forwarding
+ * for unknown/hallucinated placeholders and un-pseudonymized PII leaks.
+ */
+export function checkCloudOutput(
+  cloudResponseText: string,
+  entries: MappingEntry[]
+): OutputCheckResult {
+  const activePseudos = new Set(
+    entries.filter((e) => e.status === 'Aktiv').map((e) => e.pseudonym.trim())
+  );
+  const unknownPlaceholders = new Set<string>();
+  const tokenRegex = /\[[A-Z0-9ÄÖÜ_]+_\d+\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRegex.exec(cloudResponseText)) !== null) {
+    if (!activePseudos.has(m[0])) {
+      unknownPlaceholders.add(m[0]);
+    }
+  }
+
+  const leakedPiiMatches = new Set<string>();
+  const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+  while ((m = emailRegex.exec(cloudResponseText)) !== null) {
+    leakedPiiMatches.add(m[0]);
+  }
+  const ibanRegex = /\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b/g;
+  while ((m = ibanRegex.exec(cloudResponseText)) !== null) {
+    if (isValidIban(m[0])) leakedPiiMatches.add(m[0]);
+  }
+  const taxRegex = /\b[1-9]\d{10}\b/g;
+  while ((m = taxRegex.exec(cloudResponseText)) !== null) {
+    if (isValidGermanTaxId(m[0])) leakedPiiMatches.add(m[0]);
+  }
+
+  const unknownList = Array.from(unknownPlaceholders);
+  const leakedList = Array.from(leakedPiiMatches);
+  return {
+    safe: unknownList.length === 0 && leakedList.length === 0,
+    unknownPlaceholders: unknownList,
+    leakedPiiMatches: leakedList,
   };
 }
 

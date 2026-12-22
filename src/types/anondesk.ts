@@ -19,6 +19,23 @@ export interface CustomRegexRule {
   enabled: boolean;
 }
 
+export type DetectionStage = 'vorlauf' | 'engine' | 'nachzug' | 'restwort';
+
+export type RundlaufStatus = 'exakt' | 'wortlaut' | 'fehler';
+
+export interface RundlaufResult {
+  status: RundlaufStatus;
+  label: 'zeichengenau' | 'im Wortlaut' | 'weicht ab';
+  safeToForward: boolean;
+  details?: string;
+}
+
+export interface OutputCheckResult {
+  safe: boolean;
+  unknownPlaceholders: string[];
+  leakedPiiMatches: string[];
+}
+
 export interface DetectionRules {
   detectTableNames: boolean;     // "Nachname, Vorname"
   expandNameAliases: boolean;    // "Vorname Nachname" & "Nachname" aus "Nachname, Vorname"
@@ -27,9 +44,17 @@ export interface DetectionRules {
   detectTimes: boolean;          // HH:MM
   detectEmails: boolean;         // E-Mail-Adressen
   detectPhones: boolean;         // Telefonnummern
-  detectIbans: boolean;          // IBAN
+  detectIbans: boolean;          // IBAN (Mod-97 validiert)
   detectAddresses: boolean;      // Straßen, Hausnummern & PLZ + Ort
   detectCaseIds: boolean;        // Aktenzeichen, Fall- & Patientennummern
+  detectTaxIds?: boolean;        // Deutsche Steuer-ID (11-stellig, ISO 7064)
+  detectSvnr?: boolean;          // Rentenversicherungsnummer (SVNR)
+  detectHealthIds?: boolean;     // eGK Krankenversichertennummer
+  detectCreditCards?: boolean;   // Kreditkarten (Luhn-validiert, ohne IBAN-Überlappung)
+  detectLicensePlates?: boolean; // Deutsche KFZ-Kennzeichen
+  enableRestwortPass?: boolean;  // Stufe 4: Restwort-Nachname nach Namenserkennung
+  enableRundlaufCheck?: boolean; // 3-stufige Rundlauf-Prüfung (zeichengenau/im Wortlaut/weicht ab)
+  learnedTerms?: string[];       // Stufe 3 (Nachzug): Manuell nachgelernte Begriffe
   customRegexRules: CustomRegexRule[];
   whitelist: string[];           // Ausschlussliste: Begriffe, die niemals pseudonymisiert werden
 }
@@ -59,6 +84,7 @@ export interface ReplacementMatch {
   replacement: string;
   category: MappingCategory;
   isNew: boolean;
+  stage?: DetectionStage;
 }
 
 export interface ProcessResult {
@@ -66,6 +92,7 @@ export interface ProcessResult {
   updatedEntries: MappingEntry[];
   newlyAdded: MappingEntry[];
   replacements: ReplacementMatch[];
+  rundlauf?: RundlaufResult;
 }
 
 export type ThemeMode = 'light' | 'dark';
@@ -175,6 +202,14 @@ export const DEFAULT_WINDOWS_CONFIG: WindowsConfig = {
     detectIbans: false,
     detectAddresses: true,
     detectCaseIds: true,
+    detectTaxIds: true,
+    detectSvnr: true,
+    detectHealthIds: true,
+    detectCreditCards: true,
+    detectLicensePlates: false,
+    enableRestwortPass: true,
+    enableRundlaufCheck: true,
+    learnedTerms: [],
     customRegexRules: [],
     whitelist: [],
   },

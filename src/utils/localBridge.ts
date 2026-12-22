@@ -27,3 +27,31 @@ export async function checkLocalAppHealth(port: number): Promise<LocalBridgeHeal
     return { ok: false };
   }
 }
+
+export interface KuckuckGateHealth {
+  ok: boolean;
+  klassen?: number;
+  speicher?: string;
+}
+
+/**
+ * Checks whether kuckuck_gate_server.py is reachable on loopback 127.0.0.1:<port>
+ * (default 8086). Never connects to non-loopback hosts.
+ */
+export async function checkKuckuckGateHealth(port = 8086): Promise<KuckuckGateHealth> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/zustand`, { method: 'GET' });
+    if (!res.ok) return { ok: false };
+    const data = (await res.json()) as {
+      klassen?: number;
+      speicher?: string;
+    };
+    return {
+      ok: true,
+      klassen: data.klassen,
+      speicher: data.speicher,
+    };
+  } catch {
+    return { ok: false };
+  }
+}

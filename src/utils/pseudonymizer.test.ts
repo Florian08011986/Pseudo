@@ -37,12 +37,14 @@ import {
 import { parseBulkExcelRows } from './excelCodec';
 import {
   buildInlineDiffSegments,
+  checkCloudOutput,
   depseudonymizeText,
   detectPotentialLeaks,
   detectSuspiciousTerms,
   getNextPseudonym,
   pseudonymizeText,
   testCustomRegexRule,
+  verifyRoundTrip,
 } from './pseudonymizer';
 
 test('getNextPseudonym increments cleanly without collision after gaps', () => {
@@ -488,5 +490,66 @@ test('auditReport strictly strips clear text and outputs only metadata and pseud
   assert.equal(parsed.containsClearText, false);
   assert.ok(!json.includes('Mustermann'));
 });
+
+test('4-stage pipeline protects IBAN from Luhn partial match and detects German Tax ID, SVNR, eGK, Nachzug, and Restwort', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    detectIbans: true,
+    detectTaxIds: true,
+    detectSvnr: true,
+    detectHealthIds: true,
+    detectCreditCards: true,
+    enableRestwortPass: true,
+    enableRundlaufCheck: true,
+    learnedTerms: ['Sonderprojekt-Alpha'],
+  };
+  const sample = [
+    'IBAN DE89 3704 0044 0532 0130 00, Steuer-ID 86095742719, SVNR 12 150385 M 001, eGK A123456789.',
+    'Patientin Vera Ostermann kam zu Sonderprojekt-Alpha. Später meldete sich Ostermann erneut.',
+  ].join('\n');
+
+  const res = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-22');
+
+  assert.ok(res.outputText.includes('[IBAN_01]'));
+  assert.ok(!res.outputText.includes('[KARTE_01]'));
+  assert.ok(res.outputText.includes('[STEUER_ID_01]'));
+  assert.ok(res.outputText.includes('[SVNR_01]'));
+  assert.ok(res.outputText.includes('[EGK_01]'));
+  assert.ok(res.outputText.includes('[NACHZUG_01]'));
+  assert.ok(!res.outputText.includes('Ostermann'), 'Restwort pass must catch standalone surname Ostermann');
+  assert.equal(res.rundlauf?.status, 'exakt');
+  assert.equal(res.rundlauf?.safeToForward, true);
+});
+
+test('verifyRoundTrip detects exakt, wortlaut, and fehler states', () => {
+  const ok = verifyRoundTrip('Termin am 04.11.2026.', 'Termin am [DATUM_01].', INITIAL_MAPPINGS);
+  assert.equal(ok.status, 'exakt');
+  assert.equal(ok.safeToForward, true);
+
+  const wortlaut = verifyRoundTrip('Termin am\n04.11.2026.', 'Termin am [DATUM_01].', INITIAL_MAPPINGS);
+  assert.equal(wortlaut.status, 'wortlaut');
+  assert.equal(wortlaut.safeToForward, true);
+
+  const broken = verifyRoundTrip('Termin am 04.11.2026.', 'Termin am [DATUM_99].', INITIAL_MAPPINGS);
+  assert.equal(broken.status, 'fehler');
+  assert.equal(broken.safeToForward, false);
+});
+
+test('checkCloudOutput (Regel 3) flags hallucinated placeholders and leaked PII', () => {
+  const clean = checkCloudOutput('Antwort für [PATIENT_01] am [DATUM_01].', INITIAL_MAPPINGS);
+  assert.equal(clean.safe, true);
+  assert.deepEqual(clean.unknownPlaceholders, []);
+  assert.deepEqual(clean.leakedPiiMatches, []);
+
+  const unsafe = checkCloudOutput(
+    'Antwort für [PATIENT_99] mit Kontakt test@beispiel.de und Steuer-ID 86095742719.',
+    INITIAL_MAPPINGS
+  );
+  assert.equal(unsafe.safe, false);
+  assert.deepEqual(unsafe.unknownPlaceholders, ['[PATIENT_99]']);
+  assert.ok(unsafe.leakedPiiMatches.includes('test@beispiel.de'));
+  assert.ok(unsafe.leakedPiiMatches.includes('86095742719'));
+});
+
 
 
