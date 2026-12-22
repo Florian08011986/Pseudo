@@ -29,8 +29,10 @@ import {
   type DatabaseProfile,
   type MappingCategory,
   type MappingEntry,
+  type OutputCheckResult,
   type PrivacySettings,
   type ReplacementStats,
+  type RundlaufResult,
   type SessionAuditEvent,
   type ThemeMode,
   type WindowsConfig,
@@ -49,6 +51,7 @@ import {
 } from './utils/documentCodec';
 import {
   buildInlineDiffSegments,
+  checkCloudOutput,
   depseudonymizeText,
   detectPotentialLeaks,
   detectSuspiciousTerms,
@@ -99,6 +102,8 @@ interface LastRunState {
   replacementCount: number;
   byCategory: Record<MappingCategory, number>;
   pseudonymIds: string[];
+  rundlauf?: RundlaufResult;
+  outputCheck?: OutputCheckResult;
 }
 
 interface LoadedDocxSource {
@@ -710,6 +715,7 @@ export default function App() {
       replacementCount: processed.replacements.length,
       byCategory,
       pseudonymIds,
+      rundlauf: processed.rundlauf,
     });
     setPendingLeakWarning(null);
     setStats((prev) => ({
@@ -756,6 +762,7 @@ export default function App() {
     if (!inputText.trim()) return;
     pushUndoSnapshot();
     const processed = depseudonymizeText(inputText, mappings);
+    const outputCheck = checkCloudOutput(inputText, mappings);
     const byCategory = countByCategoryFromReplacements(processed.replacements);
     const pseudonymIds = extractPseudonymIdsFromReplacements(processed.replacements, 'show');
     setOutputText(processed.outputText);
@@ -768,6 +775,7 @@ export default function App() {
       replacementCount: processed.replacements.length,
       byCategory,
       pseudonymIds,
+      outputCheck,
     });
     setPendingLeakWarning(null);
     setStats((prev) => ({
@@ -1900,6 +1908,61 @@ export default function App() {
                 </span>
               )}
             </div>
+
+            {/* Rundlauf-Status-Badge (3-stufig: zeichengenau / im Wortlaut / weicht ab) */}
+            {lastRun?.mode === 'hide' && lastRun.rundlauf && (
+              <div
+                role={lastRun.rundlauf.status === 'fehler' ? 'alert' : 'status'}
+                className={`mt-2.5 px-3 py-2 border rounded-lg flex items-center justify-between gap-2 text-xs ${
+                  lastRun.rundlauf.status === 'exakt'
+                    ? isDark
+                      ? 'bg-emerald-950/35 border-emerald-800/70 text-emerald-200'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : lastRun.rundlauf.status === 'wortlaut'
+                    ? isDark
+                      ? 'bg-amber-950/35 border-amber-800/70 text-amber-200'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                    : isDark
+                    ? 'bg-red-950/40 border-red-800/80 text-red-200'
+                    : 'bg-red-50 border-red-200 text-red-950'
+                }`}
+              >
+                <span className="font-semibold">
+                  Rundlauf-Prüfung: {lastRun.rundlauf.label}
+                  {lastRun.rundlauf.status === 'fehler' ? ' — bitte nicht weitergeben' : ''}
+                </span>
+                {lastRun.rundlauf.details && (
+                  <span className="opacity-85 truncate">{lastRun.rundlauf.details}</span>
+                )}
+              </div>
+            )}
+
+            {/* Regel-3-Warnbanner bei Cloud-Rückübersetzung */}
+            {lastRun?.mode === 'show' && lastRun.outputCheck && !lastRun.outputCheck.safe && (
+              <div
+                role="alert"
+                className={`mt-2.5 p-3 border rounded-lg space-y-1 text-xs ${
+                  isDark
+                    ? 'bg-amber-950/40 border-amber-800/80 text-amber-200'
+                    : 'bg-amber-50 border-amber-200 text-amber-950'
+                }`}
+              >
+                <div className="font-semibold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                  Regel-3-Ausgabeprüfung: Auffälligkeiten in der Antwort erkannt
+                </div>
+                {lastRun.outputCheck.unknownPlaceholders.length > 0 && (
+                  <div className="opacity-90 break-words">
+                    Unbekannte Platzhalter: {lastRun.outputCheck.unknownPlaceholders.join(', ')}
+                  </div>
+                )}
+                {lastRun.outputCheck.leakedPiiMatches.length > 0 && (
+                  <div className="opacity-90 break-words">
+                    Möglicher Klartext in Cloud-Antwort: {lastRun.outputCheck.leakedPiiMatches.join(', ')}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Inline Leck-Warnung vor dem Kopieren / Speichern */}
             {pendingLeakWarning && (
