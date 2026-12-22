@@ -44,7 +44,7 @@ import { checkLocalAppHealth } from '../utils/localBridge';
 import { testCustomRegexRule } from '../utils/pseudonymizer';
 
 export type SettingsTab = 'general' | 'regex' | 'batch' | 'stats';
-type BooleanRuleKey = Exclude<keyof DetectionRules, 'customRegexRules' | 'whitelist'>;
+type BooleanRuleKey = Exclude<keyof DetectionRules, 'customRegexRules' | 'whitelist' | 'learnedTerms'>;
 
 interface SettingsModalProps {
   open: boolean;
@@ -127,8 +127,43 @@ const RULE_ITEMS: {
   },
   {
     key: 'detectIbans',
-    title: 'IBAN-Kontonummern',
-    description: 'Erkennt europäische IBAN-Muster als [IBAN_XX].',
+    title: 'IBAN-Kontonummern (Mod-97)',
+    description: 'Erkennt Mod-97-validierte IBANs im Vorlauf als [IBAN_XX] (schützt vor Luhn-Teilmatches).',
+  },
+  {
+    key: 'detectTaxIds',
+    title: 'Steuer-ID (11-stellig, ISO 7064)',
+    description: 'Erkennt prüfziffern-validierte deutsche Steuer-IDs als [STEUER_ID_XX].',
+  },
+  {
+    key: 'detectSvnr',
+    title: 'Rentenversicherungsnummer (SVNR)',
+    description: 'Erkennt deutsche Sozialversicherungsnummern als [SVNR_XX].',
+  },
+  {
+    key: 'detectHealthIds',
+    title: 'eGK Krankenversichertennummer',
+    description: 'Erkennt 10-stellige eGK-Nummern (Buchstabe + 9 Ziffern) als [EGK_XX].',
+  },
+  {
+    key: 'detectCreditCards',
+    title: 'Kreditkarten (Luhn-validiert)',
+    description: 'Erkennt Luhn-gültige Kartennummern als [KARTE_XX] — niemals innerhalb von IBANs.',
+  },
+  {
+    key: 'detectLicensePlates',
+    title: 'KFZ-Kennzeichen',
+    description: 'Erkennt deutsche KFZ-Kennzeichen (z. B. B-AB 1234) als [KFZ_XX].',
+  },
+  {
+    key: 'enableRestwortPass',
+    title: 'Stufe 4: Restwort-Nachname',
+    description: 'Fängt übrig gebliebene Nachnamen-Fragmente nach erkannten Personennamen ab.',
+  },
+  {
+    key: 'enableRundlaufCheck',
+    title: 'Rundlauf-Prüfung (3-stufig)',
+    description: 'Prüft nach jedem Durchgang die Rückübersetzung (zeichengenau / im Wortlaut / weicht ab).',
   },
 ];
 
@@ -1164,7 +1199,7 @@ export function SettingsModal({
                       </div>
                       <input
                         type="checkbox"
-                        checked={config.rules[item.key]}
+                        checked={Boolean(config.rules[item.key])}
                         onChange={() => toggleRule(item.key)}
                         className="mt-0.5 w-4 h-4 rounded border-slate-400 text-[#1D4ED8] focus:ring-[#1D4ED8] shrink-0"
                       />
