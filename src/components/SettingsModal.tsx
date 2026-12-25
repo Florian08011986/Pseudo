@@ -262,6 +262,7 @@ export function SettingsModal({
 
   // Whitelist state
   const [whitelistInput, setWhitelistInput] = useState('');
+  const [learnedInput, setLearnedInput] = useState('');
 
   // Batch document processing state
   const [batchFiles, setBatchFiles] = useState<File[]>([]);
@@ -323,6 +324,7 @@ export function SettingsModal({
 
   const customRules = config.rules.customRegexRules ?? [];
   const whitelist = config.rules.whitelist ?? [];
+  const learnedTerms = config.rules.learnedTerms ?? [];
   const enabledCustomCount = customRules.filter((r) => r.enabled).length;
   const hasPin = Boolean(privacy.sensitivePinHash && privacy.sensitivePinSalt);
   const isPinLocked = privacy.blockDatabaseInSensitiveMode && hasPin;
@@ -555,6 +557,51 @@ export function SettingsModal({
       rules: {
         ...config.rules,
         whitelist: whitelist.filter((w) => w !== term),
+      },
+    });
+  };
+
+  const handleAddLearnedTerms = (e: React.FormEvent) => {
+    e.preventDefault();
+    const incoming = learnedInput
+      .split(/[\n,;]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (incoming.length === 0) return;
+
+    const existingLower = new Set(learnedTerms.map((w) => w.toLowerCase()));
+    const merged = [...learnedTerms];
+    let added = 0;
+    for (const term of incoming) {
+      if (!existingLower.has(term.toLowerCase())) {
+        merged.push(term);
+        existingLower.add(term.toLowerCase());
+        added++;
+      }
+    }
+    if (added > 0) {
+      onUpdateConfig({
+        ...config,
+        rules: {
+          ...config.rules,
+          learnedTerms: merged,
+        },
+      });
+      setRegexFeedback(
+        added === 1
+          ? `„${incoming[0]}“ zum Nachzug (Active Learning) hinzugefügt.`
+          : `${added} Begriffe zum Nachzug (Active Learning) hinzugefügt.`
+      );
+    }
+    setLearnedInput('');
+  };
+
+  const handleRemoveLearnedTerm = (term: string) => {
+    onUpdateConfig({
+      ...config,
+      rules: {
+        ...config.rules,
+        learnedTerms: learnedTerms.filter((w) => w !== term),
       },
     });
   };
@@ -1278,6 +1325,67 @@ export function SettingsModal({
                           onClick={() => handleRemoveWhitelistTerm(term)}
                           aria-label={`'${term}' von Ausschlussliste entfernen`}
                           className="text-slate-400 hover:text-red-500"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Nachzug / Active Learning — Immer ersetzen */}
+              <section className={`border rounded-xl p-4 space-y-3 ${subCardCls}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display text-sm font-semibold">
+                      Nachzug (Active Learning) — Immer ersetzen
+                    </h3>
+                    <p className={`text-[11px] mt-0.5 ${mutedCls}`}>
+                      Begriffe, Projektnamen oder Eigennamen, die in Stufe 3 (Nachzug) automatisch
+                      als [NACHZUG_XX] pseudonymisiert werden sollen.
+                    </p>
+                  </div>
+                  <span className={`font-mono text-xs tabular-nums ${mutedCls}`}>
+                    {learnedTerms.length}
+                  </span>
+                </div>
+
+                <form onSubmit={handleAddLearnedTerms} className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={learnedInput}
+                    onChange={(e) => setLearnedInput(e.target.value)}
+                    placeholder="z. B. Sonderprojekt-Alpha, Interner Code (Komma-getrennt)"
+                    className={`flex-1 min-w-[220px] h-9 px-3 text-xs border rounded-lg focus:outline-none ${inputCls}`}
+                  />
+                  <button
+                    type="submit"
+                    disabled={!learnedInput.trim()}
+                    className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 rounded-lg"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Nachlernen</span>
+                  </button>
+                </form>
+
+                {learnedTerms.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {learnedTerms.map((term) => (
+                      <span
+                        key={term}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border rounded-md ${
+                          isDark
+                            ? 'bg-emerald-950/40 border-emerald-800/70 text-emerald-200'
+                            : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        }`}
+                      >
+                        <span>{term}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveLearnedTerm(term)}
+                          aria-label={`'${term}' aus Nachzug entfernen`}
+                          className="text-emerald-500 hover:text-red-500"
                         >
                           <X className="w-3 h-3" />
                         </button>
