@@ -364,6 +364,9 @@ export function pseudonymizeText(
     let m: RegExpExecArray | null;
     while ((m = phoneRegex.exec(inputText)) !== null) {
       if (isInsideProtectedSpan(m.index, m.index + m[0].length)) continue;
+      // Avoid eating the middle of space/hyphen-separated digit sequences (e.g. card numbers)
+      const prefixSlice = inputText.slice(Math.max(0, m.index - 2), m.index);
+      if (/\d[\s-]?$/.test(prefixSlice)) continue;
       const phone = m[0];
       const digitsOnly = phone.replace(/\D/g, '');
       if (digitsOnly.length >= 7 && !/^\d{2}\.\d{2}\.\d{4}$/.test(phone.trim())) {
@@ -483,14 +486,16 @@ export function pseudonymizeText(
 
   const rundlauf =
     rules.enableRundlaufCheck !== false
-      ? verifyRoundTrip(
-          inputText,
-          outputText,
-          workingEntries,
-          rules.expandNameAliases,
-          whitelistSet,
-          finalLookup
-        )
+      ? replacements.length === 0
+        ? { status: 'exakt' as const, label: 'zeichengenau' as const, safeToForward: true }
+        : verifyRoundTrip(
+            inputText,
+            outputText,
+            workingEntries,
+            rules.expandNameAliases,
+            whitelistSet,
+            finalLookup
+          )
       : undefined;
 
   return {

@@ -551,5 +551,74 @@ test('checkCloudOutput (Regel 3) flags hallucinated placeholders and leaked PII'
   assert.ok(unsafe.leakedPiiMatches.includes('86095742719'));
 });
 
+test('Vorlauf protects Personal-Nr. from phone regex partial match and preserves full address replacement', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    detectCaseIds: true,
+    detectPhones: true,
+    detectAddresses: true,
+  };
+  const sample =
+    'Mitarbeiter Personal-Nr. 017612345678 wohnt in der Musterstraße 47, 82407 Wielenbach.';
+  const res = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-25');
+
+  assert.ok(res.outputText.includes('[AKTE_01]'));
+  assert.ok(!res.outputText.includes('[TEL_01]'), 'Phone regex must not eat Personal-Nr. digits');
+  assert.ok(res.outputText.includes('[ADRESSE_01]'));
+  assert.ok(res.outputText.includes('[PLZ_ORT_01]'));
+  assert.ok(!res.outputText.includes('Musterstraße'));
+  assert.equal(res.rundlauf?.status, 'exakt');
+});
+
+test('Engine detects valid Luhn card & German KFZ plates while rejecting invalid Luhn numbers', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    detectCreditCards: true,
+    detectLicensePlates: true,
+  };
+  const sample =
+    'Karte gültig: 4532 0151 1283 0366, ungültig: 4532 0151 1283 0367. Fahrzeuge: B-XY 1234 und M-AB 99E.';
+  const res = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-25');
+
+  assert.ok(res.outputText.includes('[KARTE_01]'));
+  assert.ok(!res.outputText.includes('[KARTE_02]'));
+  assert.ok(res.outputText.includes('4532 0151 1283 0367'));
+  assert.ok(res.outputText.includes('[KFZ_01]'));
+  assert.ok(res.outputText.includes('[KFZ_02]'));
+  assert.equal(res.rundlauf?.status, 'exakt');
+});
+
+test('Restwort pass respects whitelist and does not replace whitelisted surnames', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    enableRestwortPass: true,
+    whitelist: ['Ostermann'],
+  };
+  const sample = 'Patientin Vera Ostermann erschien pünktlich. Rückfrage an Ostermann.';
+  const res = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-25');
+
+  assert.ok(res.outputText.includes('[PATIENT_03]'));
+  assert.ok(res.outputText.includes('Rückfrage an Ostermann.'));
+});
+
+test('pseudonymizeText is idempotent on already-pseudonymized output', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    detectIbans: true,
+    detectTaxIds: true,
+    enableRestwortPass: true,
+    enableRundlaufCheck: true,
+  };
+  const sample =
+    'Frau Dr. Weber (Steuer-ID 86095742719, IBAN DE89 3704 0044 0532 0130 00) am 12.11.2026.';
+  const first = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-25');
+  const second = pseudonymizeText(first.outputText, first.updatedEntries, rules, '2026-12-25');
+
+  assert.equal(second.outputText, first.outputText);
+  assert.equal(second.newlyAdded.length, 0);
+  assert.equal(second.rundlauf?.status, 'exakt');
+});
+
+
 
 
