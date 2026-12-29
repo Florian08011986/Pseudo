@@ -37,12 +37,14 @@ import {
 import { parseBulkExcelRows } from './excelCodec';
 import {
   buildInlineDiffSegments,
+  checkCloudOutput,
   depseudonymizeText,
   detectPotentialLeaks,
   detectSuspiciousTerms,
   getNextPseudonym,
   pseudonymizeText,
   testCustomRegexRule,
+  verifyRoundTrip,
 } from './pseudonymizer';
 
 test('getNextPseudonym increments cleanly without collision after gaps', () => {
@@ -488,5 +490,135 @@ test('auditReport strictly strips clear text and outputs only metadata and pseud
   assert.equal(parsed.containsClearText, false);
   assert.ok(!json.includes('Mustermann'));
 });
+
+test('4-stage pipeline protects IBAN from Luhn partial match and detects German Tax ID, SVNR, eGK, Nachzug, and Restwort', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    detectIbans: true,
+    detectTaxIds: true,
+    detectSvnr: true,
+    detectHealthIds: true,
+    detectCreditCards: true,
+    enableRestwortPass: true,
+    enableRundlaufCheck: true,
+    learnedTerms: ['Sonderprojekt-Alpha'],
+  };
+  const sample = [
+    'IBAN DE89 3704 0044 0532 0130 00, Steuer-ID 86095742719, SVNR 12 150385 M 001, eGK A123456789.',
+    'Patientin Vera Ostermann kam zu Sonderprojekt-Alpha. Später meldete sich Ostermann erneut.',
+  ].join('\n');
+
+  const res = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-22');
+
+  assert.ok(res.outputText.includes('[IBAN_01]'));
+  assert.ok(!res.outputText.includes('[KARTE_01]'));
+  assert.ok(res.outputText.includes('[STEUER_ID_01]'));
+  assert.ok(res.outputText.includes('[SVNR_01]'));
+  assert.ok(res.outputText.includes('[EGK_01]'));
+  assert.ok(res.outputText.includes('[NACHZUG_01]'));
+  assert.ok(!res.outputText.includes('Ostermann'), 'Restwort pass must catch standalone surname Ostermann');
+  assert.equal(res.rundlauf?.status, 'exakt');
+  assert.equal(res.rundlauf?.safeToForward, true);
+});
+
+test('verifyRoundTrip detects exakt, wortlaut, and fehler states', () => {
+  const ok = verifyRoundTrip('Termin am 04.11.2026.', 'Termin am [DATUM_01].', INITIAL_MAPPINGS);
+  assert.equal(ok.status, 'exakt');
+  assert.equal(ok.safeToForward, true);
+
+  const wortlaut = verifyRoundTrip('Termin am\n04.11.2026.', 'Termin am [DATUM_01].', INITIAL_MAPPINGS);
+  assert.equal(wortlaut.status, 'wortlaut');
+  assert.equal(wortlaut.safeToForward, true);
+
+  const broken = verifyRoundTrip('Termin am 04.11.2026.', 'Termin am [DATUM_99].', INITIAL_MAPPINGS);
+  assert.equal(broken.status, 'fehler');
+  assert.equal(broken.safeToForward, false);
+});
+
+test('checkCloudOutput (Regel 3) flags hallucinated placeholders and leaked PII', () => {
+  const clean = checkCloudOutput('Antwort für [PATIENT_01] am [DATUM_01].', INITIAL_MAPPINGS);
+  assert.equal(clean.safe, true);
+  assert.deepEqual(clean.unknownPlaceholders, []);
+  assert.deepEqual(clean.leakedPiiMatches, []);
+
+  const unsafe = checkCloudOutput(
+    'Antwort für [PATIENT_99] mit Kontakt test@beispiel.de und Steuer-ID 86095742719.',
+    INITIAL_MAPPINGS
+  );
+  assert.equal(unsafe.safe, false);
+  assert.deepEqual(unsafe.unknownPlaceholders, ['[PATIENT_99]']);
+  assert.ok(unsafe.leakedPiiMatches.includes('test@beispiel.de'));
+  assert.ok(unsafe.leakedPiiMatches.includes('86095742719'));
+});
+
+test('Vorlauf protects Personal-Nr. from phone regex partial match and preserves full address replacement', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    detectCaseIds: true,
+    detectPhones: true,
+    detectAddresses: true,
+  };
+  const sample =
+    'Mitarbeiter Personal-Nr. 017612345678 wohnt in der Musterstraße 47, 82407 Wielenbach.';
+  const res = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-25');
+
+  assert.ok(res.outputText.includes('[AKTE_01]'));
+  assert.ok(!res.outputText.includes('[TEL_01]'), 'Phone regex must not eat Personal-Nr. digits');
+  assert.ok(res.outputText.includes('[ADRESSE_01]'));
+  assert.ok(res.outputText.includes('[PLZ_ORT_01]'));
+  assert.ok(!res.outputText.includes('Musterstraße'));
+  assert.equal(res.rundlauf?.status, 'exakt');
+});
+
+test('Engine detects valid Luhn card & German KFZ plates while rejecting invalid Luhn numbers', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    detectCreditCards: true,
+    detectLicensePlates: true,
+  };
+  const sample =
+    'Karte gültig: 4532 0151 1283 0366, ungültig: 4532 0151 1283 0367. Fahrzeuge: B-XY 1234 und M-AB 99E.';
+  const res = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-25');
+
+  assert.ok(res.outputText.includes('[KARTE_01]'));
+  assert.ok(!res.outputText.includes('[KARTE_02]'));
+  assert.ok(res.outputText.includes('4532 0151 1283 0367'));
+  assert.ok(res.outputText.includes('[KFZ_01]'));
+  assert.ok(res.outputText.includes('[KFZ_02]'));
+  assert.equal(res.rundlauf?.status, 'exakt');
+});
+
+test('Restwort pass respects whitelist and does not replace whitelisted surnames', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    enableRestwortPass: true,
+    whitelist: ['Ostermann'],
+  };
+  const sample = 'Patientin Vera Ostermann erschien pünktlich. Rückfrage an Ostermann.';
+  const res = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-25');
+
+  assert.ok(res.outputText.includes('[PATIENT_03]'));
+  assert.ok(res.outputText.includes('Rückfrage an Ostermann.'));
+});
+
+test('pseudonymizeText is idempotent on already-pseudonymized output', () => {
+  const rules = {
+    ...DEFAULT_WINDOWS_CONFIG.rules,
+    detectIbans: true,
+    detectTaxIds: true,
+    enableRestwortPass: true,
+    enableRundlaufCheck: true,
+  };
+  const sample =
+    'Frau Dr. Weber (Steuer-ID 86095742719, IBAN DE89 3704 0044 0532 0130 00) am 12.11.2026.';
+  const first = pseudonymizeText(sample, INITIAL_MAPPINGS, rules, '2026-12-25');
+  const second = pseudonymizeText(first.outputText, first.updatedEntries, rules, '2026-12-25');
+
+  assert.equal(second.outputText, first.outputText);
+  assert.equal(second.newlyAdded.length, 0);
+  assert.equal(second.rundlauf?.status, 'exakt');
+});
+
+
 
 
